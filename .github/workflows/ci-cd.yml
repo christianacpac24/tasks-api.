@@ -1,0 +1,108 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:   # adds the "Run workflow" button
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Build
+        run: npm run build
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Integration tests
+        run: npm run test:integration
+
+      - name: Build Docker image
+        run: docker build --build-arg APP_VERSION=${{ github.sha }} -t tasks-api:ci .
+
+      - name: Smoke test the image
+        run: |
+          docker run -d --name smoke -p 3000:3000 tasks-api:ci
+          curl --fail --retry 10 --retry-delay 2 --retry-all-errors http://localhost:3000/health
+
+      - name: Package artifact
+        run: docker save tasks-api:ci | gzip > tasks-api.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tasks-api-image
+          path: tasks-api.tar.gz
+          retention-days: 7
+
+  deploy:
+    name: Deploy to Render
+    needs: ci                               # gate 1: all tests passed
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'   # gate 2: main only
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    concurrency:
+      group: production
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tasks-api-image
+
+      - name: Push image to GitHub Container Registry
+        id: push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          gunzip -c tasks-api.tar.gz | docker load
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$GITHUB_SHA" latest; do
+            docker tag tasks-api:ci "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+          echo "image=$IMAGE:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger Render deployment
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          IMAGE: ${{ steps.push.outputs.image }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "::error::Secret RENDER_DEPLOY_HOOK_URL is not set (see README, one-time setup)"
+            exit 1
+          fi
+          curl --fail-with-body -sS -G "$HOOK" --data-urlencode "imgURL=$IMAGE"
+
+      - name: Health check
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "::error::Variable APP_URL is not set (see README, one-time setup)"
+            exit 1
+          fi
+          # Wait up to about 5 minutes for THIS commit to be the one answering
+          for i in $(seq 1 30); do
+            body=$(curl -s --max-time 10 "${APP_URL%/}/health" || true)
+            echo "Attempt $i: $body"
+            if echo "$body" | grep -q "\"version\":\"$GITHUB_SHA\""; then
+              echo "Deployment verified"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::New version did not become healthy in time"
+          exit 1
